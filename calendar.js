@@ -125,8 +125,12 @@ function sendShiftCalendarIcsEmails(targetMembers) {
 
     try {
       const icsContent = buildShiftIcsContent(memberName, workDays, sheetName);
-      const fileName = `shift_${sheetName.replace('_シフト表', '')}_${memberName}.ics`;
-      const icsBlob = Utilities.newBlob(icsContent, 'text/calendar; charset=utf-8', fileName);
+      // ファイル名は非ASCIIによるメーラー側の添付不具合を防ぐため英数字にする
+      const monthNum = sheetName.replace(/[^0-9]/g, '');
+      const fileName = monthNum ? `shift_${monthNum}.ics` : 'shift_calendar.ics';
+      // MIMEタイプに charset パラメータや text/calendar を使うと Gmail がインライン解釈して
+      // 添付ファイル一覧から消えることがあるため、確実にファイル添付される application/ics を使用する
+      const icsBlob = Utilities.newBlob(icsContent, 'application/ics', fileName);
 
       const subject = `【シフト確定】${sheetName.replace('_', ' ')} の出勤予定（カレンダー登録用）`;
       const workDaysText = workDays
@@ -142,8 +146,10 @@ function sendShiftCalendarIcsEmails(targetMembers) {
 ${workDaysText}
 
 ■ Googleカレンダーへの登録方法:
-添付の「${fileName}」を開いて「カレンダーに追加」を選択すると、
-上記の出勤予定をまとめてGoogleカレンダーに登録できます。
+・PCの場合: 添付の「${fileName}」をダウンロードし、Googleカレンダーの
+  右上歯車アイコン「設定」＞「インポートとエクスポート」から読み込むと、
+  全出勤日をまとめて登録できます。
+・スマホの場合: 添付ファイル「${fileName}」を開いてカレンダーに追加してください。
 
 よろしくお願いいたします。`;
 
