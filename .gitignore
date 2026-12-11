@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# clasp local credentials & project ID
+.clasprc.json
+.clasp.json
+
+# Node.js / tooling
+node_modules/
+
+# Environment variables
+.env

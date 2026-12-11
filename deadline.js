@@ -148,7 +148,7 @@ function onFormSubmitTrigger(e) {
 
   const prop = PropertiesService.getScriptProperties();
   const notificationEmail = prop.getProperty('NOTIFICATION_EMAIL');
-  const formId = prop.getProperty('LATEST_FORM_ID');
+  const rawFormId = prop.getProperty('LATEST_FORM_ID');
   const timestamp = e.values[0];
 
   // 1. 回答内容とメールアドレス列の特定（列の挿入に強い動的取得）
@@ -198,9 +198,9 @@ ${respondentEmail ? `■ メールアドレス: ${respondentEmail}\n` : ''}
   }
 
   // 3. 回答者への確認メールの自動返送 & 編集用URLの取得
-  if (respondentEmail && formId) {
+  if (respondentEmail && rawFormId) {
     try {
-      const form = FormApp.openById(formId);
+      const form = openFormByIdOrUrl(rawFormId);
       const responses = form.getResponses();
       let editUrl = '';
       let responseDetails = '';
@@ -316,15 +316,15 @@ ${editUrl}
  */
 function checkDeadlineOnScheduledDate() {
   const prop = PropertiesService.getScriptProperties();
-  const formId = prop.getProperty('LATEST_FORM_ID');
+  const rawFormId = prop.getProperty('LATEST_FORM_ID');
 
-  if (!formId) {
+  if (!rawFormId) {
     console.log('対象フォームのIDが見つかりません。チェックをスキップします。');
     return;
   }
 
   try {
-    const form = FormApp.openById(formId);
+    const form = openFormByIdOrUrl(rawFormId);
 
     // すでに締め切られている場合は何もしない
     if (!form.isAcceptingResponses()) {
