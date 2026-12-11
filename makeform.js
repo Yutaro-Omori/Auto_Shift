@@ -141,6 +141,7 @@ function createNewMonthForm() {
       const body = `新しいシフト希望フォームが作成されました。
       
 ■ フォームタイトル: ${title}
+■ フォームID: ${form.getId()}
 ■ 回答用URL: ${form.getPublishedUrl()}
 ■ 編集用URL: ${form.getEditUrl()}
 

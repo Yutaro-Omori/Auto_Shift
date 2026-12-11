@@ -6,13 +6,90 @@ const N_VALUES = [2, 3, 4];         // n連勤禁止 (2=1日おき, 3=2連勤ま
 const SOLVER_TIMEOUT_MS = 330000;   // 5分30秒でタイムアウト → フォールバックへ
 
 // ============================================================
+//  フォームID/URL 抽出・安全なフォームオープン
+// ============================================================
+
+/**
+ * 入力文字列（フォームID単体、編集用URL、または回答用URL）からフォームIDを抽出・検証する
+ */
+function extractFormIdFromInput(rawInput) {
+  if (!rawInput) return '';
+  const trimmed = rawInput.toString().trim();
+  if (!trimmed) return '';
+
+  // 回答用（公開）URL (/d/e/1FAIpQL...) または公開ID (1FAIpQL...) の誤入力を検出
+  if (/\/forms\/d\/e\//.test(trimmed) || /^1FAIpQL[a-zA-Z0-9_-]+$/.test(trimmed)) {
+    throw new Error(
+      '入力されたのは「回答用（公開）URL/ID（1FAIpQL...）」です。\n' +
+      'Googleフォーム編集画面のURL（https://docs.google.com/forms/d/【ここのID】/edit）のID、または編集用URL全体を指定してください。\n' +
+      '※フォームにアクセスできない場合は、メニューの「回答シートから直接シフトを作成」をご利用ください。'
+    );
+  }
+
+  // URL形式 (https://docs.google.com/forms/d/<ID>/edit 等) からID部分を抽出
+  const urlMatch = trimmed.match(/\/forms\/d\/([a-zA-Z0-9_-]+)/);
+  if (urlMatch) {
+    return urlMatch[1];
+  }
+
+  return trimmed;
+}
+
+/**
+ * フォームIDまたは編集URLから安全にフォームを開く（失敗時は原因診断付きエラーを投げる）
+ */
+function openFormByIdOrUrl(rawInput) {
+  const formId = extractFormIdFromInput(rawInput);
+  if (!formId) throw new Error('フォームIDが指定されていません。');
+
+  try {
+    return FormApp.openById(formId);
+  } catch (e) {
+    let currentUser = '';
+    try {
+      currentUser = Session.getEffectiveUser().getEmail() || Session.getActiveUser().getEmail() || '';
+    } catch (_) {}
+
+    const accountHint = currentUser
+      ? `\n現在の実行アカウント: ${currentUser}`
+      : '';
+
+    throw new Error(
+      `フォームを開けませんでした（ID: ${formId}）。\n` +
+      `元エラー: ${e.message}${accountHint}\n\n` +
+      `【主な原因と対処法】\n` +
+      `1. テストフォームをゴミ箱に移動・削除した\n` +
+      `2. 編集用URL（/d/〇〇/edit）以外のIDが設定されている\n` +
+      `3. 複数Googleアカウントに同時ログインしており、フォーム作成アカウントと権限が一致しない\n\n` +
+      `※フォーム本体を開けない場合でも、スプレッドシートに回答データがあればメニューの「回答シートから直接シフトを作成」からシフト表を作成できます。`
+    );
+  }
+}
+
+// ============================================================
 //  メイン関数: フォームデータ取得 → 最適化 → スプレッドシート出力
 // ============================================================
 function generateShiftTable(formId) {
   if (!formId) throw new Error('フォームIDが指定されていません。');
 
+  const normalizedId = extractFormIdFromInput(formId);
+
   // 1. フォームの取得とメタデータの動的解析
-  const form = FormApp.openById(formId);
+  let form;
+  try {
+    form = openFormByIdOrUrl(normalizedId);
+  } catch (openErr) {
+    // フォールバック: スプレッドシート上に同じフォームIDに紐づく回答シートがあれば自動救済
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const linkedSheet = findResponseSheetByFormId(ss, normalizedId);
+    if (linkedSheet) {
+      console.log(`フォーム本体を開けなかったため、紐づく回答シート「${linkedSheet.getName()}」からシフトを作成します。`);
+      generateShiftTableFromResponseSheet(linkedSheet);
+      return;
+    }
+    throw openErr;
+  }
+
   const items = form.getItems();
   const formTitle = form.getTitle();
 
@@ -50,15 +127,203 @@ function generateShiftTable(formId) {
       const t = ir.getItem().getTitle();
       if (t === '出勤の可否を選択して下さい。') gridAnswers = ir.getResponse();
     });
-    if (respondentName && gridAnswers) {
+    if (respondentName && gridAnswers && attendanceMap[respondentName]) {
+      originalDateRows.forEach(date => { attendanceMap[respondentName][date] = false; });
       gridAnswers.forEach((answer, index) => {
-        if (answer === '出勤可能' && attendanceMap[respondentName]) {
+        if (answer === '出勤可能' && originalDateRows[index]) {
           attendanceMap[respondentName][originalDateRows[index]] = true;
         }
       });
     }
   });
 
+  buildAndOutputShiftTable(memberChoices, originalDateRows, attendanceMap, formTitle);
+}
+
+/**
+ * スプレッドシート上の「フォームの回答」シートから直接シフト表を作成する
+ * （フォームIDエラーやフォーム削除・権限不一致時のフォールバック／直接実行用）
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet=} targetSheet 省略時はアクティブシートまたは最新の回答シート
+ * @return {string} 使用した回答シート名
+ */
+function generateShiftTableFromResponseSheet(targetSheet) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = targetSheet || resolveDefaultResponseSheet(ss);
+  if (!sheet) {
+    throw new Error('有効な「フォームの回答」シートが見つかりません。');
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 1 || lastCol < 2) {
+    throw new Error(`シート「${sheet.getName()}」にデータがありません。`);
+  }
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(h => h.trim());
+  const parsedCols = parseResponseSheetColumns(headers);
+
+  if (parsedCols.dateCols.length === 0) {
+    throw new Error(`シート「${sheet.getName()}」から出勤可否の日付列（「出勤の可否を選択して下さい。 [M/D (曜)]」）が見つかりませんでした。`);
+  }
+
+  const memberChoices = getMemberList();
+  if (memberChoices.length === 0) {
+    throw new Error('メンバー名簿にメンバーが登録されていません。');
+  }
+
+  const emailToName = getMemberEmailToNameMap();
+  const originalDateRows = parsedCols.dateCols.map(c => c.dateLabel);
+
+  const attendanceMap = {};
+  memberChoices.forEach(member => {
+    attendanceMap[member] = {};
+    originalDateRows.forEach(date => { attendanceMap[member][date] = false; });
+  });
+
+  if (lastRow >= 2) {
+    const rows = sheet.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();
+    rows.forEach(row => {
+      let respondentName = '';
+      if (parsedCols.emailColIdx >= 0) {
+        const email = (row[parsedCols.emailColIdx] || '').trim().toLowerCase();
+        if (email && emailToName[email]) {
+          respondentName = emailToName[email];
+        }
+      }
+      // 旧形式フォールバック: 氏名列がある場合
+      if (!respondentName && parsedCols.nameColIdx >= 0) {
+        respondentName = (row[parsedCols.nameColIdx] || '').trim();
+      }
+
+      if (!respondentName || !attendanceMap[respondentName]) return;
+
+      // 同一人物の複数行がある場合は後ろ（最新）の行で上書き
+      originalDateRows.forEach(date => { attendanceMap[respondentName][date] = false; });
+      parsedCols.dateCols.forEach(colInfo => {
+        const val = (row[colInfo.colIdx] || '').trim();
+        if (val === '出勤可能' || val === '○') {
+          attendanceMap[respondentName][colInfo.dateLabel] = true;
+        }
+      });
+    });
+  }
+
+  // フォームタイトルをリンク先または日付範囲から推定
+  let formTitle = '';
+  try {
+    const linkedUrl = sheet.getFormUrl();
+    if (linkedUrl) {
+      const linkedId = extractFormIdFromInput(linkedUrl);
+      if (linkedId) {
+        formTitle = FormApp.openById(linkedId).getTitle();
+      }
+    }
+  } catch (_) {
+    // フォームが開けない場合は日付範囲からタイトルを組み立てる
+  }
+
+  if (!formTitle) {
+    const firstMd = originalDateRows[0].split(' ')[0];
+    const lastMd = originalDateRows[originalDateRows.length - 1].split(' ')[0];
+    formTitle = `${firstMd}〜${lastMd} シフト希望`;
+  }
+
+  buildAndOutputShiftTable(memberChoices, originalDateRows, attendanceMap, formTitle);
+  return sheet.getName();
+}
+
+/**
+ * 回答シートのヘッダーからメールアドレス列・氏名列・日付列を解析する
+ */
+function parseResponseSheetColumns(headers) {
+  let emailColIdx = -1;
+  let nameColIdx = -1;
+  const dateCols = [];
+
+  headers.forEach((h, idx) => {
+    const lower = h.toLowerCase();
+    if (emailColIdx === -1 && (lower.includes('メールアドレス') || lower.includes('email'))) {
+      emailColIdx = idx;
+      return;
+    }
+    if (nameColIdx === -1 && h === '氏名を選択して下さい') {
+      nameColIdx = idx;
+      return;
+    }
+    const bracketMatch = h.match(/\[(\d{1,2}\/\d{1,2}\s*\([^)]+\))\]/);
+    if (bracketMatch) {
+      dateCols.push({ colIdx: idx, dateLabel: bracketMatch[1].trim() });
+    }
+  });
+
+  return { emailColIdx, nameColIdx, dateCols };
+}
+
+/**
+ * シートがフォーム回答シートかどうか判定する
+ */
+function isFormResponseSheet(sheet) {
+  if (!sheet || sheet.getLastRow() < 1 || sheet.getLastColumn() < 2) return false;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(h => h.trim());
+  const parsed = parseResponseSheetColumns(headers);
+  return parsed.dateCols.length > 0;
+}
+
+/**
+ * 指定フォームIDにリンクされている回答シートを探す
+ */
+function findResponseSheetByFormId(ss, formId) {
+  const sheets = ss.getSheets();
+  for (let i = 0; i < sheets.length; i++) {
+    const s = sheets[i];
+    if (!isFormResponseSheet(s)) continue;
+    try {
+      const url = s.getFormUrl();
+      if (url && url.indexOf(formId) !== -1) {
+        return s;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+/**
+ * アクティブシートまたは最新の回答シートを取得する
+ */
+function resolveDefaultResponseSheet(ss) {
+  const active = ss.getActiveSheet();
+  if (isFormResponseSheet(active)) {
+    return active;
+  }
+
+  const candidates = ss.getSheets().filter(isFormResponseSheet);
+  if (candidates.length === 0) return null;
+
+  // シート名の末尾番号や最終タイムスタンプで最新のシートを選択
+  let best = candidates[0];
+  let bestTime = -1;
+  candidates.forEach(s => {
+    const lastRow = s.getLastRow();
+    let ts = 0;
+    if (lastRow >= 2) {
+      const val = s.getRange(lastRow, 1).getValue();
+      if (val instanceof Date && !isNaN(val.getTime())) {
+        ts = val.getTime();
+      }
+    }
+    if (ts >= bestTime) {
+      bestTime = ts;
+      best = s;
+    }
+  });
+  return best;
+}
+
+/**
+ * 共通処理: 集計済みマップから最適化ソルバーを実行してシフト表シートに出力する
+ */
+function buildAndOutputShiftTable(memberChoices, originalDateRows, attendanceMap, formTitle) {
   // 3. 日付ごとの候補者リスト構築 & 誰も出勤不可の日を除外
   const candidatesMap = {};
   originalDateRows.forEach(date => {
